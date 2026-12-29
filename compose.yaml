@@ -1,0 +1,23 @@
+services:
+  whisper:
+    build: .
+    ports:
+      - "127.0.0.1:${WHISPER_PORT:-8081}:8081"
+    environment:
+      WHISPER_MODEL: ${WHISPER_MODEL:-small}
+      WHISPER_THREADS: ${WHISPER_THREADS:-4}
+      WHISPER_BEAM: ${WHISPER_BEAM:-1}
+      HF_HUB_OFFLINE: ${HF_HUB_OFFLINE:-0}
+    volumes:
+      - models:/data
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+volumes:
+  models:
