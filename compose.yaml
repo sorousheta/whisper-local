@@ -6,7 +6,7 @@ services:
     environment:
       WHISPER_MODEL: ${WHISPER_MODEL:-small}
       WHISPER_THREADS: ${WHISPER_THREADS:-4}
-      WHISPER_BEAM: ${WHISPER_BEAM:-1}
+      WHISPER_BEAM: ${WHISPER_BEAM:-3}
       HF_HUB_OFFLINE: ${HF_HUB_OFFLINE:-0}
     volumes:
       - models:/data

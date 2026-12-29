@@ -29,6 +29,7 @@ def check(url, audio):
     assert json.loads(call("/healthz"))["ok"]
     assert b"Whisper Local" in call("/")
     assert b"MediaRecorder" in call("/static/app.js")
+    assert b"AudioWorkletProcessor" in call("/static/preview.js")
     for _ in range(600):
         status = json.loads(call("/api/status"))
         if status["state"] == "error":
@@ -48,6 +49,8 @@ def check(url, audio):
             stream.setparams((1, 2, 16000, 0, "NONE", "none"))
             stream.writeframes(bytes(32000))
         silence = json.loads(call("/api/transcribe", data.getvalue()))
+        streamed = call("/api/transcribe?stream=true", data.getvalue())
+        assert json.loads(streamed)["data"]["text"] == ""
     assert not silence["text"] and silence["duration"] == 1
     print("Health, UI, validation and silence checks passed.", status["model"])
 
@@ -56,6 +59,15 @@ def check(url, audio):
         assert result["text"] and result["duration"] > 0 and result["processing"] > 0
         assert all(0 <= s["start"] <= s["end"] for s in result["segments"])
         print("Speech recognized.", result["duration"], "seconds, RTF", result["rtf"])
+        lines = call("/api/transcribe?language=fa&stream=true", audio.read_bytes()).splitlines()
+        *progress, final = map(json.loads, lines)
+        assert final["type"] == "result" and progress
+        assert all(event["type"] == "progress" for event in progress)
+        text = " ".join(event["text"] for event in progress if event["text"])
+        assert text == final["data"]["text"]
+        assert text == " ".join(part["text"] for part in final["data"]["segments"])
+        assert final["data"]["duration"] == result["duration"]
+        print("Streaming and final transcript agree.", len(progress), "windows")
 
 
 if __name__ == "__main__":

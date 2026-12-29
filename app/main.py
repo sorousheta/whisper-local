@@ -1,14 +1,15 @@
 """Local HTTP interface. No audio or transcript is saved by the application."""
 
 import io
+import json
 import logging
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -100,29 +101,51 @@ def retry():
     return status()
 
 
-@app.post("/api/transcribe")
-async def transcribe(request: Request, language: Literal["fa", "auto", "en"] = "fa"):
+async def reserve_model():
+    """A request-scoped dependency holds the slot through the last streamed byte."""
     if service.state != "ready":
         raise HTTPException(503, "مدل هنوز آماده نیست.")
     if not service.lock.acquire(blocking=False):
         raise HTTPException(409, "یک فایل در حال پردازش است. کمی بعد دوباره امتحان کن.")
     try:
-        with io.BytesIO() as data:
-            async for chunk in request.stream():
-                if data.tell() + len(chunk) > engine.MAX_BYTES:
-                    raise HTTPException(413, "حجم فایل باید حداکثر ۵۰ مگابایت باشد.")
-                data.write(chunk)
-            if not data.tell():
-                raise HTTPException(400, "صدایی دریافت نشد.")
-            data.seek(0)
-            try:
-                return await run_in_threadpool(engine.recognize, service.model, data, language)
-            except engine.TooLong:
-                raise HTTPException(413, "مدت صدا باید حداکثر ۱۰ دقیقه باشد.")
-            except engine.InvalidAudio:
-                raise HTTPException(422, "صدا خوانده نشد. یک فایل صوتی سالم انتخاب کن.")
-            except Exception:
-                log.exception("Transcription failed")
-                raise HTTPException(500, "تبدیل انجام نشد. گزارش سرویس را بررسی کن.")
+        yield service.model
     finally:
         service.lock.release()
+
+
+def stream_result(model, audio, language):
+    try:
+        for event in engine.events(model, audio, language):
+            yield json.dumps(event, ensure_ascii=False) + "\n"
+    except Exception:
+        log.exception("Streaming transcription failed")
+        yield json.dumps({"type": "error", "detail": "پردازش صدا کامل نشد. دوباره امتحان کن."}) + "\n"
+
+
+@app.post("/api/transcribe")
+async def transcribe(request: Request, language: Literal["fa", "auto", "en"] = "fa",
+                     stream: bool = False, model=Depends(reserve_model, scope="request")):
+    with io.BytesIO() as data:
+        async for chunk in request.stream():
+            if data.tell() + len(chunk) > engine.MAX_BYTES:
+                raise HTTPException(413, "حجم فایل باید حداکثر ۵۰ مگابایت باشد.")
+            data.write(chunk)
+        if not data.tell():
+            raise HTTPException(400, "صدایی دریافت نشد.")
+        data.seek(0)
+        try:
+            audio = await run_in_threadpool(engine.decode, data)
+        except engine.TooLong:
+            raise HTTPException(413, "مدت صدا باید حداکثر ۱۰ دقیقه باشد.")
+        except engine.InvalidAudio:
+            raise HTTPException(422, "صدا خوانده نشد. یک فایل صوتی سالم انتخاب کن.")
+
+    if stream:
+        return StreamingResponse(stream_result(model, audio, language),
+                                 media_type="application/x-ndjson",
+                                 headers={"X-Accel-Buffering": "no"})
+    try:
+        return await run_in_threadpool(engine.recognize, model, audio, language)
+    except Exception:
+        log.exception("Transcription failed")
+        raise HTTPException(500, "تبدیل انجام نشد. گزارش سرویس را بررسی کن.")

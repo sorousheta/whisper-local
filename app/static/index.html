@@ -40,6 +40,7 @@
         </button>
         <input hidden type="file" id="file" accept="audio/*,.wav,.mp3,.ogg,.opus,.m4a,.flac,.webm,.aac,.mp4">
       </div>
+      <label class="preview"><input id="preview" type="checkbox"> پیش‌نمایش متن حین ضبط</label>
       <p class="limit">تا ۱۰ دقیقه و ۵۰ مگابایت &nbsp;·&nbsp; می‌تونی فایل رو همین‌جا رها کنی.</p>
       <div id="review" hidden>
         <audio id="audio" preload="metadata" controls></audio>
@@ -58,6 +59,7 @@
         </div>
       </div>
       <div dir="auto" id="text" tabindex="0">متن اینجا نمایش داده می‌شه.</div>
+      <p id="warning" role="status" hidden></p>
       <details id="parts" hidden><summary>جمله‌ها و زمان پخش</summary><div id="list"></div></details>
       <dl id="metrics" hidden>
         <div><dt>مدت صدا</dt><dd id="duration"></dd></div>

@@ -39,6 +39,10 @@ canvas{flex:1;min-width:0;height:70px}
 .limit,#message{font-size:13px;text-align:center}
 #message{margin:14px auto;min-height:25px}
 #message.error{color:#982a1a}
+.preview{width:auto;justify-content:center;gap:6px;margin:12px auto 6px;cursor:pointer;color:var(--ink)}
+.preview input{width:16px;height:16px;accent-color:var(--green)}
+#text.draft{color:var(--gray)}
+#warning{margin-top:10px;padding:8px 12px;border-radius:10px;background:#fff6e3;color:#7a4918;font-size:14px}
 #review{border-top:1px solid var(--line);margin-top:16px;padding-top:16px}
 audio{flex:1;min-width:0;max-width:100%;height:42px}
 #notice{background:#fff6e3;border:1px solid #f1dfb9;border-radius:14px;padding:12px 18px;font-size:14px;margin-bottom:16px}

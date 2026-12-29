@@ -21,6 +21,7 @@ function controls() {
   $("studio").classList.toggle("live", live);
   $("record").disabled = busy && !live;
   $("recordText").textContent = live ? "توقف ضبط" : "شروع ضبط";
+  $("preview").disabled = busy;
   $("choose").disabled = $("lang").disabled = $("clear").disabled = busy;
   $("review").hidden = !clip || live;
   $("voice").hidden = !clip || clip instanceof File;
@@ -87,7 +88,8 @@ new ResizeObserver(() => { if (phase !== "recording") draw(); }).observe(canvas)
 function resetOutput() {
   result = null;
   $("text").textContent = "متن اینجا نمایش داده می‌شه.";
-  $("text").classList.remove("filled");
+  $("text").classList.remove("filled", "draft");
+  $("warning").hidden = true;
   $("parts").hidden = $("metrics").hidden = true;
   $("parts").open = false;
   $("list").replaceChildren();
@@ -100,7 +102,7 @@ function reset() {
   $("source").textContent = "میکروفون";
   $("clock").textContent = "00:00";
   resetOutput();
-  message("بعد از توقف ضبط، تبدیل به‌صورت خودکار شروع می‌شه.");
+  idleHint();
   controls();
 }
 function selectClip(blob, name) {
@@ -140,6 +142,62 @@ for (const name of ["dragover", "dragleave", "drop"]) {
   });
 }
 
+function wav(samples, rate) {
+  const header = new DataView(new ArrayBuffer(44));
+  const tag = (at, s) => [...s].forEach((ch, i) => header.setUint8(at + i, ch.charCodeAt(0)));
+  tag(0, "RIFF"); header.setUint32(4, 36 + samples.byteLength, true);
+  tag(8, "WAVEfmt "); header.setUint32(16, 16, true);
+  header.setUint16(20, 1, true); header.setUint16(22, 1, true);
+  header.setUint32(24, rate, true); header.setUint32(28, rate * 2, true);
+  header.setUint16(32, 2, true); header.setUint16(34, 16, true);
+  tag(36, "data"); header.setUint32(40, samples.byteLength, true);
+  return new Blob([header, samples], { type: "audio/wav" });
+}
+
+function upload(blob, stream) {
+  return fetch("/api/transcribe?language=" + $("lang").value + "&stream=" + stream, {
+    method:"POST", headers:{"Content-Type":"application/octet-stream"}, body:blob
+  });
+}
+
+async function startPreview(context, source) {
+  await context.audioWorklet.addModule("/static/preview.js");
+  const node = new AudioWorkletNode(context, "voice-preview", {
+    numberOfOutputs: 0, channelCount: 1, channelCountMode: "explicit"
+  });
+  const session = {pending: null, stopped: false, skipped: false};
+  const text = [];
+  node.port.onmessage = ({data}) => {
+    if (session.stopped || phase !== "recording") return;
+    // Keep at most one inference in flight on slower CPUs. The final pass
+    // always uses the complete recording, including the last partial window.
+    if (session.pending || !ready()) { session.skipped = true; return; }
+    session.pending = (async () => {
+      const response = await upload(wav(data, context.sampleRate), false);
+      if (!response.ok) throw Error();
+      const part = await response.json();
+      if (session.stopped) return;
+      if (session.skipped || part.uncertain?.length) text.push("…");
+      session.skipped = false;
+      if (part.text) text.push(part.text);
+      $("text").textContent = text.join(" ") || "در انتظار گفتار…";
+      $("text").classList.add("draft", "filled");
+    })().catch(() => {
+      session.skipped = true;
+      if (!session.stopped) message("پیش‌نمایش موقتاً در دسترس نیست. ضبط ادامه داره.");
+    }).finally(() => { session.pending = null; });
+  };
+  source.connect(node);
+  return session;
+}
+
+function idleHint() {
+  message($("preview").checked ?
+    "حین ضبط هر ۵ ثانیه یک بخش برای پیش‌نمایش پردازش می‌شه. متن نهایی بعد از توقف آماده می‌شه." :
+    "بعد از توقف ضبط، تبدیل به‌صورت خودکار شروع می‌شه.");
+}
+$("preview").onchange = () => { if (!clip) idleHint(); };
+
 function releaseMic(stream) {
   cancelAnimationFrame(animation);
   stream?.getTracks().forEach(track => track.stop());
@@ -164,17 +222,27 @@ $("record").onclick = async () => {
     stream = await navigator.mediaDevices.getUserMedia({audio: true});
     recorder = new MediaRecorder(stream);
     const chunks = [];
-    let failed = false;
+    let failed = false, preview;
     recorder.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
     recorder.onerror = () => { failed = true; };
     const stopAfter = setTimeout(() => {
       if (recorder.state === "recording") recorder.stop();
     }, ((model.maxSeconds || 600) - 1) * 1000);
-    recorder.onstop = () => {
+    recorder.onstop = async () => {
+      if (preview) preview.stopped = true;
       clearTimeout(stopAfter);
       const data = new Blob(chunks, {type:recorder.mimeType});
       releaseMic(stream);
-      if (failed || !data.size) return message("ضبط ناموفق بود. دوباره امتحان کن.", true);
+      if (failed || !data.size) {
+        resetOutput();
+        return message("ضبط ناموفق بود. دوباره امتحان کن.", true);
+      }
+      if (preview?.pending) {
+        phase = "finishing"; controls();
+        message("در حال پایان پیش‌نمایش و آماده‌سازی نسخه‌ی نهایی…");
+        await preview.pending;
+        phase = "idle";
+      }
       selectClip(data, "صدای ضبط‌شده");
       if (ready() && clip) transcribe();
     };
@@ -182,14 +250,20 @@ $("record").onclick = async () => {
       micContext = new AudioContext();
       analyser = micContext.createAnalyser();
       analyser.fftSize = 1024;
-      micContext.createMediaStreamSource(stream).connect(analyser);
+      const source = micContext.createMediaStreamSource(stream);
+      source.connect(analyser);
       meterData = new Uint8Array(analyser.fftSize);
+      if ($("preview").checked && micContext.audioWorklet) {
+        preview = await startPreview(micContext, source).catch(() => null);
+      }
     } catch { analyser = null; }
     try { recorder.start(500); } catch (e) { clearTimeout(stopAfter); throw e; }
     reset();
     phase = "recording"; controls();
     $("source").textContent = "در حال ضبط";
-    message("برای پایان صحبت، «توقف ضبط» رو بزن.");
+    if (preview) message("متن فعلی پیش‌نمایشه. برای تبدیل کامل، «توقف ضبط» رو بزن.");
+    else if ($("preview").checked) message("پیش‌نمایش فعال نشد. تبدیل بعد از توقف انجام می‌شه.");
+    else message("برای پایان صحبت، «توقف ضبط» رو بزن.");
     liveSince = Date.now(); draw();
   } catch (e) {
     releaseMic(stream);
@@ -199,15 +273,43 @@ $("record").onclick = async () => {
   }
 };
 
+async function readTranscript(response) {
+  if (!response.headers.get("content-type")?.includes("application/x-ndjson")) {
+    return response.json();
+  }
+  const reader = response.body.getReader(), decoder = new TextDecoder();
+  let pending = "", final;
+  const text = [];
+  while (true) {
+    const {value, done} = await reader.read();
+    pending += decoder.decode(value, {stream: !done});
+    const lines = pending.split("\n");
+    pending = lines.pop();
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      const event = JSON.parse(line);
+      if (event.type === "error") throw Error(event.detail);
+      if (event.type === "result") final = event.data;
+      if (event.type !== "progress") continue;
+      if (event.text) text.push(event.text);
+      $("text").textContent = text.join(" ") || "در حال بررسی صدا…";
+      $("text").classList.add("filled", "draft");
+      message("پردازش تا " + num.format(event.through) + " از " + num.format(event.duration) + " ثانیه");
+    }
+    if (done) break;
+  }
+  if (!final) throw Error("Incomplete response");
+  return final;
+}
+
 async function transcribe() {
   if (!clip || phase !== "idle" || !ready()) return;
   phase = "working"; controls(); audio.pause();
   message("در حال پردازش صدا روی CPU…");
   try {
-    const response = await fetch("/api/transcribe?language=" + $("lang").value, {
-      method:"POST", headers:{"Content-Type":"application/octet-stream"}, body:clip
-    });
-    const data = await response.json();
+    resetOutput();
+    const response = await upload(clip, true);
+    const data = await readTranscript(response);
     if (!response.ok) {
       if (response.status === 503) check();
       message(data.detail || "تبدیل انجام نشد.", true);
@@ -215,12 +317,18 @@ async function transcribe() {
     }
     resetOutput(); result = data;
     $("clock").textContent = clock(data.duration);
-    $("text").textContent = data.text || "گفتاری تشخیص داده نشد.";
+    const skipped = data.uncertain || [];
+    if (skipped.length) {
+      $("warning").hidden = false;
+      $("warning").textContent = "این بخش‌ها بعد از تلاش دوباره هم تکراری یا نامفهوم بودن و در خروجی نیومدن. زمان‌ها به دقیقه و ثانیه‌اند. " +
+        skipped.map(s => clock(s.start) + " تا " + clock(Math.ceil(s.end))).join("، ");
+    }
+    $("text").textContent = data.text || (skipped.length ? "متن قابل اعتمادی به دست نیومد." : "گفتاری تشخیص داده نشد.");
     $("text").classList.toggle("filled", !!data.text);
     $("duration").textContent = num.format(data.duration) + " ثانیه";
     $("elapsed").textContent = num.format(data.processing) + " ثانیه";
     $("rtf").textContent = "RTF " + data.rtf.toFixed(3);
-    $("language").textContent = ({fa:"فارسی",en:"انگلیسی"})[data.language] || data.language;
+    $("language").textContent = ({fa:"فارسی",en:"انگلیسی",und:"نامشخص"})[data.language] || data.language;
     $("metrics").hidden = false;
     $("parts").hidden = !data.segments.length;
     for (const part of data.segments) {
@@ -233,9 +341,11 @@ async function transcribe() {
       };
       $("list").append(jump);
     }
-    message(data.text ? "تبدیل انجام شد." : "صدا رو بررسی کن و دوباره امتحان کن.");
+    if (skipped.length) message("بعضی بخش‌ها نیاز به بازبینی دارن.", true);
+    else message(data.text ? "تبدیل انجام شد." : "صدا رو بررسی کن و دوباره امتحان کن.");
   } catch {
-    message("پاسخی دریافت نشد. اتصال به سرویس محلی رو بررسی کن.", true);
+    resetOutput();
+    message("تبدیل کامل نشد. سرویس محلی رو بررسی کن و دوباره تلاش کن.", true);
     check();
   } finally { phase = "idle"; controls(); }
 }
@@ -259,4 +369,4 @@ $("copy").onclick = async () => {
 };
 $("retry").onclick = () => check(true);
 $("run").onclick = transcribe;
-controls(); check();
+controls(); idleHint(); check();
